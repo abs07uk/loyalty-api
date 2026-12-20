@@ -1,0 +1,55 @@
+name: ci
+
+on:
+  push:
+    branches: [main]     # every push (or merged PR) to main
+  pull_request:          # every pull request
+
+permissions:
+  contents: read         # can read the repo's code, nothing else
+
+jobs:
+  test:
+    runs-on: ubuntu-latest           # a fresh Linux machine from GitHub
+    steps:
+      - uses: actions/checkout@v5    # download the repo's code onto that machine
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"     # same Python as the Dockerfile
+      - run: python -m unittest -v   # your two tests; if one fails, the run stops here
+
+  build:
+    needs: test                       # only start if "test" passed
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write                 # allows asking GitHub for an OIDC token (for Azure sign-in)
+    env:
+      IMAGE: ${{ vars.ACR_NAME }}.azurecr.io/loyalty-api
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Work out the image tag (short commit ID)
+        run: echo "TAG=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      - name: Build the image
+        run: docker build --build-arg APP_VERSION="$TAG" -t "$IMAGE:$TAG" .
+
+      - name: Scan the image (fail on fixable HIGH/CRITICAL)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest \
+            image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$IMAGE:$TAG"
+
+      - name: Sign in to Azure (OIDC, no secrets)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Push to ACR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          az acr login --name "${{ vars.ACR_NAME }}"
+          docker push "$IMAGE:$TAG"
