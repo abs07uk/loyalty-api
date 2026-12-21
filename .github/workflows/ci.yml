@@ -86,7 +86,7 @@ jobs:
       - name: Update the image tag and push a branch
         working-directory: gitops
         run: |
-          sed -i "s/^  tag: .*/  tag: ${TAG}/" "$GITOPS_FILE"
+          sed -i "s/^  tag: .*/  tag: \"${TAG}\"/" "$GITOPS_FILE"
           git diff --exit-code && { echo "Tag already ${TAG}, nothing to do"; exit 0; } || true
           BRANCH="ci/loyalty-api-dev-${TAG}"
           git config user.name  "loyalty-api CI"
