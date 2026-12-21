@@ -53,3 +53,60 @@ jobs:
         run: |
           az acr login --name "${{ vars.ACR_NAME }}"
           docker push "$IMAGE:$TAG"
+  deploy-dev:
+    needs: build                       # only after the image is built, scanned and pushed
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write                  # same OIDC sign-in as build
+    env:
+      ADO_ORG: https://dev.azure.com/Cloudroutes
+      ADO_PROJECT: hrg-platform
+      GITOPS_FILE: workloads/loyalty/dev/loyalty-api.yaml
+    steps:
+      - name: Work out the image tag (same short commit ID as build)
+        run: echo "TAG=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      - name: Sign in to Azure (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Clone platform-gitops with an Entra token (no PAT)
+        run: |
+          ADO_TOKEN=$(az account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798 --query accessToken -o tsv)
+          echo "::add-mask::$ADO_TOKEN"
+          git -c http.extraheader="AUTHORIZATION: bearer $ADO_TOKEN" \
+            clone "$ADO_ORG/$ADO_PROJECT/_git/platform-gitops" gitops
+          echo "ADO_TOKEN=$ADO_TOKEN" >> "$GITHUB_ENV"
+
+      - name: Update the image tag and push a branch
+        working-directory: gitops
+        run: |
+          sed -i "s/^  tag: .*/  tag: ${TAG}/" "$GITOPS_FILE"
+          git diff --exit-code && { echo "Tag already ${TAG}, nothing to do"; exit 0; } || true
+          BRANCH="ci/loyalty-api-dev-${TAG}"
+          git config user.name  "loyalty-api CI"
+          git config user.email "ci@loyalty-api.invalid"
+          git switch -c "$BRANCH"
+          git commit -am "loyalty-api dev: deploy ${TAG}" -m "Built by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          git -c http.extraheader="AUTHORIZATION: bearer $ADO_TOKEN" push -u origin "$BRANCH"
+          echo "BRANCH=$BRANCH" >> "$GITHUB_ENV"
+
+      - name: Open the PR and let it complete itself
+        if: env.BRANCH != ''
+        run: |
+          az extension add --name azure-devops --only-show-errors
+          az devops configure --defaults organization="$ADO_ORG" project="$ADO_PROJECT"
+          PR=$(az repos pr create --repository platform-gitops \
+            --source-branch "$BRANCH" --target-branch main \
+            --title "loyalty-api dev: deploy ${TAG}" \
+            --description "Automated by loyalty-api CI: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --auto-complete true --squash true --delete-source-branch true \
+            --query pullRequestId -o tsv)
+          az repos pr set-vote --id "$PR" --vote approve -o none
+          echo "Opened PR $PR in platform-gitops"  
+          
